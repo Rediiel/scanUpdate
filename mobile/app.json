@@ -11,6 +11,7 @@
     },
     "android": {
       "package": "com.rediiel.mangatracker",
+      "googleServicesFile": "./google-services.json",
       "adaptiveIcon": {
         "backgroundColor": "#111827",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -30,6 +31,12 @@
     ],
     "web": {
       "favicon": "./assets/favicon.png"
-    }
+    },
+    "extra": {
+      "eas": {
+        "projectId": "07c62563-c2ff-4e19-9cf5-d1bc537db47a"
+      }
+    },
+    "owner": "rediel"
   }
 }

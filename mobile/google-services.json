@@ -1,0 +1,29 @@
+{
+  "project_info": {
+    "project_number": "895707146426",
+    "project_id": "mangatracker-b2496",
+    "storage_bucket": "mangatracker-b2496.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:895707146426:android:8fe7b9833f64478a11ba83",
+        "android_client_info": {
+          "package_name": "com.rediiel.mangatracker"
+        }
+      },
+      "oauth_client": [],
+      "api_key": [
+        {
+          "current_key": "AIzaSyBWt6lBWuz8tW3iuTv2aWNX-Ej-c0X4yOE"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": []
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}
