@@ -52,9 +52,15 @@ CREATE TABLE IF NOT EXISTS public.push_tokens (
   created_at TIMESTAMP WITH TIME ZONE DEFAULT timezone('utc'::text, now()) NOT NULL
 );
 
--- 4. Activation du RLS + politiques pour usage personnel (clé anon de l'app mobile)
--- Note : pour une app publique multi-utilisateurs, remplace ces politiques
--- par une authentification Supabase Auth + colonne user_id.
+-- 4. Droits d'accès API (GRANT) + RLS pour usage personnel (clé anon / publishable)
+-- Note : Supabase ne donne plus automatiquement les droits sur les nouvelles tables
+-- au rôle anon ; il faut donc les accorder explicitement en plus des règles RLS.
+-- Pour une app publique multi-utilisateurs, ajoute Supabase Auth + colonne user_id.
+GRANT USAGE ON SCHEMA public TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.manga_subscriptions TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.manga_chapters TO anon, authenticated;
+GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.push_tokens TO anon, authenticated;
+
 ALTER TABLE public.manga_subscriptions ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.manga_chapters ENABLE ROW LEVEL SECURITY;
 ALTER TABLE public.push_tokens ENABLE ROW LEVEL SECURITY;

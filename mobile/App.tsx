@@ -82,18 +82,25 @@ export default function App() {
       }
     });
 
-    const receivedSub = Notifications.addNotificationReceivedListener(() => {
-      syncData(true);
-    });
+    let receivedSub: Notifications.EventSubscription | null = null;
+    let responseSub: Notifications.EventSubscription | null = null;
 
-    const responseSub = Notifications.addNotificationResponseReceivedListener((response) => {
-      setActiveTab('notifications');
-      syncData(true);
-      const url = response.notification.request.content.data?.chapterUrl;
-      if (typeof url === 'string' && url.startsWith('http')) {
-        openChapterUrl(url);
-      }
-    });
+    try {
+      receivedSub = Notifications.addNotificationReceivedListener(() => {
+        syncData(true);
+      });
+
+      responseSub = Notifications.addNotificationResponseReceivedListener((response) => {
+        setActiveTab('notifications');
+        syncData(true);
+        const url = response.notification.request.content.data?.chapterUrl;
+        if (typeof url === 'string' && url.startsWith('http')) {
+          openChapterUrl(url);
+        }
+      });
+    } catch {
+      // Ignore notification listener setup errors in Expo Go Android
+    }
 
     const appStateSub = AppState.addEventListener('change', (state) => {
       if (state === 'active') {
@@ -102,8 +109,8 @@ export default function App() {
     });
 
     return () => {
-      receivedSub.remove();
-      responseSub.remove();
+      receivedSub?.remove();
+      responseSub?.remove();
       appStateSub.remove();
     };
   }, [syncData]);
