@@ -1,0 +1,26 @@
+name: Daily Manga Chapter Check
+
+on:
+  schedule:
+    # Runs once a day at 08:00 UTC (09:00 CET / 10:00 CEST)
+    - cron: '0 8 * * *'
+  workflow_dispatch: # Allows manual trigger from GitHub Actions tab for testing
+
+jobs:
+  check-chapters:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run MangaDex chapter checker
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.SUPABASE_SERVICE_ROLE_KEY }}
+          MANGA_LANGUAGES: en
+        run: node scripts/check-chapters.mjs
