@@ -1,8 +1,6 @@
 import { Ionicons } from '@expo/vector-icons';
-import React, { useState } from 'react';
+import React, { useMemo, useState } from 'react';
 import {
-  ActivityIndicator,
-  Alert,
   FlatList,
   Image,
   RefreshControl,
@@ -12,85 +10,51 @@ import {
   View,
 } from 'react-native';
 import { AddMangaModal } from '../components/AddMangaModal';
-import { fetchLatestChapter, openChapterUrl } from '../lib/mangadex';
-import { supabase } from '../lib/supabase';
-import { MangaSubscription } from '../types/manga';
+import { formatLanguageLabel } from '../lib/mangadex';
+import { MangaChapter, MangaSubscription } from '../types/manga';
 
 interface SubscriptionsTabProps {
+  userId: string;
   subscriptions: MangaSubscription[];
+  chapters: MangaChapter[];
   refreshing: boolean;
   onRefresh: () => void;
+  onSelectManga: (sub: MangaSubscription) => void;
 }
 
 export function SubscriptionsTab({
+  userId,
   subscriptions,
+  chapters,
   refreshing,
   onRefresh,
+  onSelectManga,
 }: SubscriptionsTabProps) {
   const [modalVisible, setModalVisible] = useState(false);
-  const [openingId, setOpeningId] = useState<string | null>(null);
 
-  async function handleOpenLatestChapter(sub: MangaSubscription) {
-    if (openingId) return;
-
-    if (sub.latest_chapter_url) {
-      await openChapterUrl(sub.latest_chapter_url);
-      return;
-    }
-
-    // Fallback: fetch live from MangaDex if not cached yet in Supabase
-    setOpeningId(sub.id);
-    try {
-      const latest = await fetchLatestChapter(sub.mangadex_id, 'en');
-      if (!latest) {
-        Alert.alert('Aucun chapitre', 'Aucun chapitre anglais trouvé sur MangaDex pour ce titre.');
-        return;
+  const unreadFromNotifs = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const ch of chapters) {
+      if (!ch.is_read) {
+        map.set(ch.mangadex_id, (map.get(ch.mangadex_id) || 0) + 1);
       }
-
-      if (supabase) {
-        await supabase
-          .from('manga_subscriptions')
-          .update({
-            latest_chapter: latest.chapterNumber,
-            latest_chapter_url: latest.chapterUrl,
-          })
-          .eq('id', sub.id);
-        onRefresh();
-      }
-
-      await openChapterUrl(latest.chapterUrl);
-    } catch (err: any) {
-      Alert.alert('Erreur', err?.message || 'Impossible de récupérer le dernier chapitre.');
-    } finally {
-      setOpeningId(null);
     }
-  }
+    return map;
+  }, [chapters]);
 
-  function confirmUnsubscribe(sub: MangaSubscription) {
-    Alert.alert(
-      'Se désabonner',
-      `Retirer "${sub.title}" de tes mangas suivis ?`,
-      [
-        { text: 'Annuler', style: 'cancel' },
-        {
-          text: 'Retirer',
-          style: 'destructive',
-          onPress: async () => {
-            if (!supabase) return;
-            const { error } = await supabase
-              .from('manga_subscriptions')
-              .delete()
-              .eq('id', sub.id);
-            if (error) {
-              Alert.alert('Erreur', error.message);
-            } else {
-              onRefresh();
-            }
-          },
-        },
-      ]
-    );
-  }
+  const sortedSubscriptions = useMemo(() => {
+    return [...subscriptions].sort((a, b) => {
+      const aPaused = a.is_paused ? 1 : 0;
+      const bPaused = b.is_paused ? 1 : 0;
+      if (aPaused !== bPaused) return aPaused - bPaused;
+
+      const aUnread = Math.max(a.unread_count || 0, unreadFromNotifs.get(a.mangadex_id) || 0);
+      const bUnread = Math.max(b.unread_count || 0, unreadFromNotifs.get(b.mangadex_id) || 0);
+      if (aUnread !== bUnread) return bUnread - aUnread;
+
+      return a.title.localeCompare(b.title);
+    });
+  }, [subscriptions, unreadFromNotifs]);
 
   return (
     <View style={styles.container}>
@@ -110,10 +74,10 @@ export function SubscriptionsTab({
       </View>
 
       <FlatList
-        data={subscriptions}
+        data={sortedSubscriptions}
         keyExtractor={(item) => item.id}
         contentContainerStyle={
-          subscriptions.length === 0 ? styles.emptyContainer : styles.listContent
+          sortedSubscriptions.length === 0 ? styles.emptyContainer : styles.listContent
         }
         refreshControl={
           <RefreshControl
@@ -127,7 +91,7 @@ export function SubscriptionsTab({
             <Ionicons name="library-outline" size={44} color="#475569" />
             <Text style={styles.emptyTitle}>Aucun manga suivi</Text>
             <Text style={styles.emptySubtitle}>
-              Appuie sur &quot;Ajouter&quot; pour parcourir MangaDex et t&apos;abonner à tes séries.
+              Appuie sur &quot;Ajouter&quot; pour parcourir MangaDex ou voir ce que lisent tes amis.
             </Text>
             <TouchableOpacity
               onPress={() => setModalVisible(true)}
@@ -138,13 +102,16 @@ export function SubscriptionsTab({
           </View>
         }
         renderItem={({ item }) => {
-          const isOpening = openingId === item.id;
+          const unread = Math.max(
+            item.unread_count || 0,
+            unreadFromNotifs.get(item.mangadex_id) || 0
+          );
 
           return (
             <TouchableOpacity
               activeOpacity={0.75}
-              onPress={() => handleOpenLatestChapter(item)}
-              style={styles.card}
+              onPress={() => onSelectManga(item)}
+              style={[styles.card, item.is_paused && styles.cardPaused]}
             >
               {item.cover_url ? (
                 <Image source={{ uri: item.cover_url }} style={styles.cover} />
@@ -160,37 +127,35 @@ export function SubscriptionsTab({
                 </Text>
 
                 <View style={styles.badgeRow}>
-                  <View style={styles.chapterBadge}>
-                    <Text style={styles.chapterBadgeText}>
-                      {item.latest_chapter
-                        ? `Dernier : Ch. ${item.latest_chapter}`
-                        : 'Ouvrir dernier chapitre'}
+                  {unread > 0 && (
+                    <View style={styles.unreadBadge}>
+                      <Text style={styles.unreadBadgeText}>{unread} à lire</Text>
+                    </View>
+                  )}
+
+                  <View style={styles.langBadge}>
+                    <Text style={styles.langBadgeText}>
+                      {formatLanguageLabel(item.preferred_languages)}
                     </Text>
                   </View>
+
+                  {item.is_paused && (
+                    <View style={styles.pausedBadge}>
+                      <Ionicons name="notifications-off" size={11} color="#FCD34D" />
+                      <Text style={styles.pausedBadgeText}>Pause</Text>
+                    </View>
+                  )}
                 </View>
 
-                {item.last_read_chapter !== '0' && (
-                  <Text style={styles.metaText}>
-                    Lu jusqu&apos;au Ch. {item.last_read_chapter}
-                  </Text>
-                )}
+                <Text style={styles.metaText}>
+                  {item.last_read_chapter !== '0'
+                    ? `Lu : Ch. ${item.last_read_chapter}`
+                    : 'Non commencé'}
+                  {item.latest_chapter ? ` • Dernier : Ch. ${item.latest_chapter}` : ''}
+                </Text>
               </View>
 
-              <View style={styles.actions}>
-                {isOpening ? (
-                  <ActivityIndicator size="small" color="#818CF8" />
-                ) : (
-                  <Ionicons name="open-outline" size={18} color="#818CF8" />
-                )}
-
-                <TouchableOpacity
-                  onPress={() => confirmUnsubscribe(item)}
-                  hitSlop={8}
-                  style={styles.deleteBtn}
-                >
-                  <Ionicons name="trash-outline" size={18} color="#64748B" />
-                </TouchableOpacity>
-              </View>
+              <Ionicons name="chevron-forward" size={20} color="#64748B" />
             </TouchableOpacity>
           );
         }}
@@ -198,6 +163,7 @@ export function SubscriptionsTab({
 
       <AddMangaModal
         visible={modalVisible}
+        userId={userId}
         subscriptions={subscriptions}
         onClose={() => setModalVisible(false)}
         onSubscriptionAdded={onRefresh}
@@ -277,9 +243,12 @@ const styles = StyleSheet.create({
     padding: 12,
     gap: 12,
   },
+  cardPaused: {
+    opacity: 0.72,
+  },
   cover: {
-    width: 52,
-    height: 74,
+    width: 54,
+    height: 78,
     borderRadius: 8,
     backgroundColor: '#334155',
   },
@@ -298,28 +267,47 @@ const styles = StyleSheet.create({
   },
   badgeRow: {
     flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
   },
-  chapterBadge: {
-    backgroundColor: '#312E81',
+  unreadBadge: {
+    backgroundColor: '#6366F1',
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 2,
     borderRadius: 6,
   },
-  chapterBadgeText: {
-    color: '#C7D2FE',
-    fontSize: 12,
-    fontWeight: '600',
+  unreadBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  langBadge: {
+    backgroundColor: '#0F172A',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  langBadgeText: {
+    color: '#94A3B8',
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  pausedBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    backgroundColor: '#422006',
+    paddingHorizontal: 7,
+    paddingVertical: 2,
+    borderRadius: 6,
+  },
+  pausedBadgeText: {
+    color: '#FCD34D',
+    fontSize: 11,
+    fontWeight: '700',
   },
   metaText: {
-    color: '#64748B',
+    color: '#94A3B8',
     fontSize: 12,
-  },
-  actions: {
-    alignItems: 'center',
-    gap: 14,
-    paddingLeft: 4,
-  },
-  deleteBtn: {
-    padding: 2,
   },
 });

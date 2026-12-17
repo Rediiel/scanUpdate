@@ -14,7 +14,7 @@ try {
     }),
   });
 } catch {
-  // Ignore handler setup errors in unsupported environments (e.g. web / older Expo Go)
+  // Ignore handler setup errors in unsupported environments
 }
 
 export interface PushRegistrationResult {
@@ -22,17 +22,18 @@ export interface PushRegistrationResult {
   note?: string;
 }
 
-export async function registerForPushNotificationsAsync(): Promise<PushRegistrationResult> {
+export async function registerForPushNotificationsAsync(
+  userId?: string | null
+): Promise<PushRegistrationResult> {
   try {
     if (Platform.OS === 'web') {
       return { token: null };
     }
 
-    // Expo Go Android SDK 53+ dropped remote push support and can throw on channel calls
     if (Constants.appOwnership === 'expo' && Platform.OS === 'android') {
       return {
         token: null,
-        note: 'Mode Expo Go Android : la synchro fonctionne ; les push nécessitent un APK / Development Build.',
+        note: 'Mode Expo Go Android : la synchro fonctionne ; les push nécessitent ton APK.',
       };
     }
 
@@ -43,7 +44,7 @@ export async function registerForPushNotificationsAsync(): Promise<PushRegistrat
           importance: Notifications.AndroidImportance.DEFAULT,
         });
       } catch {
-        // Non-blocking: channel setup can fail on some Android builds
+        // Non-blocking
       }
     }
 
@@ -79,16 +80,20 @@ export async function registerForPushNotificationsAsync(): Promise<PushRegistrat
     const token = tokenData.data;
 
     if (supabase && token) {
+      // Update user_id on existing device token when switching accounts on the same phone
       await supabase
         .from('push_tokens')
-        .upsert({ token }, { onConflict: 'token', ignoreDuplicates: true });
+        .upsert(
+          { token, user_id: userId || null },
+          { onConflict: 'token', ignoreDuplicates: false }
+        );
     }
 
     return { token };
   } catch (err: any) {
     return {
       token: null,
-      note: err?.message || 'Token push indisponible (configure EAS projectId ou utilise un Development Build).',
+      note: err?.message || 'Token push indisponible.',
     };
   }
 }

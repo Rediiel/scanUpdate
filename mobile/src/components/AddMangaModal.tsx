@@ -15,10 +15,16 @@ import {
 import { SafeAreaView } from 'react-native-safe-area-context';
 import { fetchLatestChapter, searchMangas } from '../lib/mangadex';
 import { supabase } from '../lib/supabase';
-import { MangaDexSearchResult, MangaSubscription } from '../types/manga';
+import {
+  FriendRecommendation,
+  LanguagePref,
+  MangaDexSearchResult,
+  MangaSubscription,
+} from '../types/manga';
 
 interface AddMangaModalProps {
   visible: boolean;
+  userId: string;
   subscriptions: MangaSubscription[];
   onClose: () => void;
   onSubscriptionAdded: () => void;
@@ -31,19 +37,75 @@ const STATUS_LABELS: Record<string, string> = {
   cancelled: 'Annulé',
 };
 
+const LANGUAGE_OPTIONS: { value: LanguagePref; label: string }[] = [
+  { value: 'en', label: 'Anglais (EN)' },
+  { value: 'fr', label: 'Français (FR)' },
+  { value: 'en,fr', label: 'EN + FR' },
+];
+
 export function AddMangaModal({
   visible,
+  userId,
   subscriptions,
   onClose,
   onSubscriptionAdded,
 }: AddMangaModalProps) {
   const [query, setQuery] = useState('');
+  const [selectedLang, setSelectedLang] = useState<LanguagePref>('en');
   const [results, setResults] = useState<MangaDexSearchResult[]>([]);
+  const [friendRecs, setFriendRecs] = useState<FriendRecommendation[]>([]);
   const [loading, setLoading] = useState(false);
   const [subscribingId, setSubscribingId] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
 
   const subscribedIds = new Set(subscriptions.map((s) => s.mangadex_id));
+
+  // Load "Suivis par tes amis" when modal opens
+  useEffect(() => {
+    if (!visible || !supabase) return;
+
+    async function loadFriendRecommendations() {
+      if (!supabase) return;
+      const [subsRes, usersRes] = await Promise.all([
+        supabase
+          .from('manga_subscriptions')
+          .select('mangadex_id,title,cover_url,user_id')
+          .neq('user_id', userId)
+          .not('user_id', 'is', null),
+        supabase.from('app_users').select('id,username'),
+      ]);
+
+      if (subsRes.error || usersRes.error) return;
+
+      const userMap = new Map<string, string>();
+      for (const u of usersRes.data || []) {
+        userMap.set(u.id, u.username);
+      }
+
+      const grouped = new Map<string, FriendRecommendation>();
+      for (const row of subsRes.data || []) {
+        if (subscribedIds.has(row.mangadex_id)) continue;
+        const uname = userMap.get(row.user_id) || 'Ami';
+        if (!grouped.has(row.mangadex_id)) {
+          grouped.set(row.mangadex_id, {
+            mangadexId: row.mangadex_id,
+            title: row.title,
+            coverUrl: row.cover_url,
+            followers: [uname],
+          });
+        } else {
+          const rec = grouped.get(row.mangadex_id)!;
+          if (!rec.followers.includes(uname)) {
+            rec.followers.push(uname);
+          }
+        }
+      }
+
+      setFriendRecs(Array.from(grouped.values()));
+    }
+
+    loadFriendRecommendations();
+  }, [visible, userId, subscriptions]);
 
   useEffect(() => {
     if (!visible) return;
@@ -53,7 +115,7 @@ export function AddMangaModal({
       setLoading(true);
       setErrorMsg(null);
       try {
-        const data = await searchMangas(query);
+        const data = await searchMangas(query, selectedLang);
         if (!cancelled) {
           setResults(data);
         }
@@ -72,24 +134,26 @@ export function AddMangaModal({
       cancelled = true;
       clearTimeout(timer);
     };
-  }, [query, visible]);
+  }, [query, selectedLang, visible]);
 
-  async function handleSubscribe(item: MangaDexSearchResult) {
+  async function handleSubscribe(mangadexId: string, title: string, coverUrl: string | null) {
     if (!supabase || subscribingId) return;
 
-    setSubscribingId(item.mangadexId);
+    setSubscribingId(mangadexId);
     try {
-      const latest = await fetchLatestChapter(item.mangadexId, 'en');
+      const latest = await fetchLatestChapter(mangadexId, selectedLang);
 
       const { error } = await supabase.from('manga_subscriptions').insert({
-        mangadex_id: item.mangadexId,
-        title: item.title,
-        cover_url: item.coverUrl,
+        user_id: userId,
+        mangadex_id: mangadexId,
+        title,
+        cover_url: coverUrl,
         latest_chapter: latest?.chapterNumber || null,
         latest_chapter_url: latest?.chapterUrl || null,
-        // Avoid flooding unread tab with backlog on initial subscribe;
-        // future daily checks will notify for every newer chapter.
         last_read_chapter: latest?.chapterNumber || '0',
+        preferred_languages: selectedLang,
+        is_paused: false,
+        unread_count: 0,
       });
 
       if (error) {
@@ -105,7 +169,12 @@ export function AddMangaModal({
   }
 
   return (
-    <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
+    <Modal
+      visible={visible}
+      animationType="slide"
+      presentationStyle="pageSheet"
+      onRequestClose={onClose}
+    >
       <SafeAreaView style={styles.container} edges={['top', 'bottom']}>
         <View style={styles.header}>
           <Text style={styles.headerTitle}>Ajouter un manga</Text>
@@ -133,9 +202,23 @@ export function AddMangaModal({
           )}
         </View>
 
-        <Text style={styles.sectionLabel}>
-          {query.trim().length > 0 ? 'Résultats MangaDex' : 'Mangas populaires sur MangaDex'}
-        </Text>
+        {/* Language selector */}
+        <View style={styles.langRow}>
+          {LANGUAGE_OPTIONS.map((opt) => {
+            const active = selectedLang === opt.value;
+            return (
+              <TouchableOpacity
+                key={opt.value}
+                onPress={() => setSelectedLang(opt.value)}
+                style={[styles.langPill, active && styles.langPillActive]}
+              >
+                <Text style={[styles.langText, active && styles.langTextActive]}>
+                  {opt.label}
+                </Text>
+              </TouchableOpacity>
+            );
+          })}
+        </View>
 
         {loading ? (
           <View style={styles.center}>
@@ -151,6 +234,66 @@ export function AddMangaModal({
             keyExtractor={(item) => item.mangadexId}
             contentContainerStyle={styles.listContent}
             keyboardShouldPersistTaps="handled"
+            ListHeaderComponent={
+              <>
+                {query.trim().length === 0 && friendRecs.length > 0 && (
+                  <View style={styles.friendsSection}>
+                    <Text style={styles.sectionLabel}>Suivis par tes amis</Text>
+                    <View style={styles.friendsList}>
+                      {friendRecs.map((rec) => {
+                        const isSubscribed = subscribedIds.has(rec.mangadexId);
+                        const isBusy = subscribingId === rec.mangadexId;
+                        return (
+                          <View key={rec.mangadexId} style={styles.card}>
+                            {rec.coverUrl ? (
+                              <Image source={{ uri: rec.coverUrl }} style={styles.cover} />
+                            ) : (
+                              <View style={[styles.cover, styles.coverPlaceholder]}>
+                                <Ionicons name="book-outline" size={22} color="#6B7280" />
+                              </View>
+                            )}
+
+                            <View style={styles.cardBody}>
+                              <Text style={styles.title} numberOfLines={2}>
+                                {rec.title}
+                              </Text>
+                              <Text style={styles.friendFollowers} numberOfLines={1}>
+                                Suivi par {rec.followers.join(', ')}
+                              </Text>
+                            </View>
+
+                            <TouchableOpacity
+                              disabled={isSubscribed || isBusy}
+                              onPress={() =>
+                                handleSubscribe(rec.mangadexId, rec.title, rec.coverUrl)
+                              }
+                              style={[
+                                styles.subscribeBtn,
+                                isSubscribed && styles.subscribedBtn,
+                              ]}
+                            >
+                              {isBusy ? (
+                                <ActivityIndicator size="small" color="#FFFFFF" />
+                              ) : isSubscribed ? (
+                                <Text style={styles.subscribedBtnText}>Abonné ✓</Text>
+                              ) : (
+                                <Text style={styles.subscribeBtnText}>S&apos;abonner</Text>
+                              )}
+                            </TouchableOpacity>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  </View>
+                )}
+
+                <Text style={styles.sectionLabel}>
+                  {query.trim().length > 0
+                    ? 'Résultats MangaDex'
+                    : 'Mangas populaires sur MangaDex'}
+                </Text>
+              </>
+            }
             ListEmptyComponent={
               <Text style={styles.emptyText}>Aucun manga trouvé pour cette recherche.</Text>
             }
@@ -179,7 +322,9 @@ export function AddMangaModal({
 
                   <TouchableOpacity
                     disabled={isSubscribed || isBusy}
-                    onPress={() => handleSubscribe(item)}
+                    onPress={() =>
+                      handleSubscribe(item.mangadexId, item.title, item.coverUrl)
+                    }
                     style={[
                       styles.subscribeBtn,
                       isSubscribed && styles.subscribedBtn,
@@ -230,7 +375,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     backgroundColor: '#1E293B',
     marginHorizontal: 16,
-    marginTop: 14,
+    marginTop: 12,
     paddingHorizontal: 12,
     borderRadius: 12,
     height: 44,
@@ -241,14 +386,46 @@ const styles = StyleSheet.create({
     color: '#F8FAFC',
     fontSize: 15,
   },
-  sectionLabel: {
+  langRow: {
+    flexDirection: 'row',
+    gap: 8,
+    marginHorizontal: 16,
+    marginTop: 10,
+    marginBottom: 4,
+  },
+  langPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    backgroundColor: '#1E293B',
+    borderWidth: 1,
+    borderColor: '#334155',
+  },
+  langPillActive: {
+    backgroundColor: '#6366F1',
+    borderColor: '#6366F1',
+  },
+  langText: {
     color: '#94A3B8',
     fontSize: 12,
     fontWeight: '600',
+  },
+  langTextActive: {
+    color: '#FFFFFF',
+  },
+  friendsSection: {
+    marginBottom: 8,
+  },
+  friendsList: {
+    gap: 10,
+  },
+  sectionLabel: {
+    color: '#94A3B8',
+    fontSize: 12,
+    fontWeight: '700',
     textTransform: 'uppercase',
     letterSpacing: 0.6,
-    marginHorizontal: 16,
-    marginTop: 14,
+    marginTop: 12,
     marginBottom: 8,
   },
   center: {
@@ -301,6 +478,11 @@ const styles = StyleSheet.create({
   status: {
     color: '#94A3B8',
     fontSize: 12,
+  },
+  friendFollowers: {
+    color: '#A5B4FC',
+    fontSize: 12,
+    fontWeight: '500',
   },
   subscribeBtn: {
     backgroundColor: '#6366F1',

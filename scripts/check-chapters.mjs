@@ -1,24 +1,25 @@
 /**
- * Daily MangaDex chapter checker + Expo Push notifier.
+ * Daily MangaDex chapter checker + Expo Push notifier (v2 multi-user).
  * Runs via GitHub Actions (Node 20+ native fetch, zero external dependencies).
  *
- * Required env vars:
- *   SUPABASE_URL
- *   SUPABASE_SERVICE_ROLE_KEY
- * Optional env vars:
- *   MANGA_LANGUAGES (comma-separated, default: "en")
+ * Features:
+ * - Deduplicates MangaDex API calls across friends following the same manga + language set
+ * - Supports per-manga languages (en, fr, or en,fr)
+ * - Respects per-subscription pause mode (is_paused)
+ * - Updates latest_chapter, latest_chapter_url, and unread_count on subscriptions
+ * - Sends targeted Expo Push notifications only to each user's registered devices
  */
 
 const SUPABASE_URL = process.env.SUPABASE_URL?.replace(/\/+$/, '');
 const SUPABASE_KEY = process.env.SUPABASE_SERVICE_ROLE_KEY;
-const LANGUAGES = (process.env.MANGA_LANGUAGES || 'en')
+const DEFAULT_LANGUAGES = (process.env.MANGA_LANGUAGES || 'en')
   .split(',')
   .map((s) => s.trim())
   .filter(Boolean);
 
 const MANGADEX_API = 'https://api.mangadex.org';
 const EXPO_PUSH_API = 'https://exp.host/--/api/v2/push/send';
-const USER_AGENT = 'MangaTrackerPersonalApp/1.0 (https://github.com/user/manga-tracker)';
+const USER_AGENT = 'MangaTrackerPersonalApp/2.0 (https://github.com/Rediiel/scanUpdate)';
 
 if (!SUPABASE_URL || !SUPABASE_KEY) {
   console.error('Missing SUPABASE_URL or SUPABASE_SERVICE_ROLE_KEY environment variable.');
@@ -46,13 +47,22 @@ async function supabaseRequest(path, { method = 'GET', body, headers = {} } = {}
   return text ? JSON.parse(text) : null;
 }
 
-async function fetchMangaFeed(mangadexId, attempt = 1) {
+function normalizeLanguages(raw) {
+  const list = (raw || '')
+    .split(',')
+    .map((s) => s.trim().toLowerCase())
+    .filter((s) => s === 'en' || s === 'fr');
+  const unique = Array.from(new Set(list)).sort();
+  return unique.length > 0 ? unique : DEFAULT_LANGUAGES;
+}
+
+async function fetchMangaFeed(mangadexId, languages, attempt = 1) {
   const params = new URLSearchParams({
-    limit: '10',
+    limit: '20',
     includeFuturePublishAt: '0',
     'order[readableAt]': 'desc',
   });
-  for (const lang of LANGUAGES) {
+  for (const lang of languages) {
     params.append('translatedLanguage[]', lang);
   }
 
@@ -69,7 +79,7 @@ async function fetchMangaFeed(mangadexId, attempt = 1) {
     const waitMs = Math.max(retryAfter * 1000, 1500 * attempt);
     console.warn(`Rate limited by MangaDex for ${mangadexId}, waiting ${waitMs}ms...`);
     await sleep(waitMs);
-    return fetchMangaFeed(mangadexId, attempt + 1);
+    return fetchMangaFeed(mangadexId, languages, attempt + 1);
   }
 
   if (!res.ok) {
@@ -99,10 +109,9 @@ function formatChapterLabel(chapter) {
   return num && String(num).trim() !== '' ? String(num).trim() : 'Oneshot';
 }
 
-async function sendExpoPushNotifications(tokens, notifications) {
-  if (tokens.length === 0 || notifications.length === 0) return;
+async function sendExpoPushNotificationsForUser(userTokens, notifications) {
+  if (userTokens.length === 0 || notifications.length === 0) return [];
 
-  // Build concise messages: up to 5 individual manga notifications, or 1 grouped summary
   const payloads = [];
   if (notifications.length <= 5) {
     for (const item of notifications) {
@@ -111,9 +120,9 @@ async function sendExpoPushNotifications(tokens, notifications) {
           ? `Chapitre ${item.newChapters[0].chapter_number} disponible`
           : `${item.newChapters.length} nouveaux chapitres (dernier : ch. ${item.latestChapter})`;
 
-      for (const tokenRow of tokens) {
+      for (const token of userTokens) {
         payloads.push({
-          to: tokenRow.token,
+          to: token,
           sound: 'default',
           title: item.title,
           body: chText,
@@ -133,9 +142,9 @@ async function sendExpoPushNotifications(tokens, notifications) {
     const extraCount = notifications.length - 3;
     const summaryBody = `${titlesPreview} et ${extraCount} autre(s) manga(s) ont de nouveaux chapitres.`;
 
-    for (const tokenRow of tokens) {
+    for (const token of userTokens) {
       payloads.push({
-        to: tokenRow.token,
+        to: token,
         sound: 'default',
         title: `${notifications.length} mangas mis à jour`,
         body: summaryBody,
@@ -171,20 +180,14 @@ async function sendExpoPushNotifications(tokens, notifications) {
     });
   }
 
-  for (const staleToken of staleTokens) {
-    console.log(`Removing unregistered push token: ${staleToken}`);
-    await supabaseRequest(
-      `push_tokens?token=eq.${encodeURIComponent(staleToken)}`,
-      { method: 'DELETE' }
-    );
-  }
+  return Array.from(staleTokens);
 }
 
 async function main() {
-  console.log(`Starting daily manga check (languages: ${LANGUAGES.join(', ')})...`);
+  console.log('Starting daily manga check (v2 multi-user)...');
 
   const subscriptions = await supabaseRequest(
-    'manga_subscriptions?select=id,mangadex_id,title,last_read_chapter,latest_chapter,latest_chapter_url'
+    'manga_subscriptions?select=id,user_id,mangadex_id,title,last_read_chapter,latest_chapter,latest_chapter_url,preferred_languages,is_paused,unread_count'
   );
 
   if (!subscriptions || subscriptions.length === 0) {
@@ -192,20 +195,41 @@ async function main() {
     return;
   }
 
-  console.log(`Checking ${subscriptions.length} subscribed manga(s)...`);
-  const notificationsToSend = [];
-
+  // Group subscriptions by (mangadex_id + normalized languages) so MangaDex is queried once per unique pair
+  const groups = new Map();
   for (const sub of subscriptions) {
+    const langs = normalizeLanguages(sub.preferred_languages);
+    const key = `${sub.mangadex_id}::${langs.join(',')}`;
+    if (!groups.has(key)) {
+      groups.set(key, {
+        mangadexId: sub.mangadex_id,
+        languages: langs,
+        subs: [],
+      });
+    }
+    groups.get(key).subs.push(sub);
+  }
+
+  console.log(
+    `Checking ${groups.size} unique manga/language pair(s) across ${subscriptions.length} subscription(s)...`
+  );
+
+  // Map<userId | 'legacy', Array<NotificationItem>>
+  const notificationsByUser = new Map();
+
+  for (const group of groups.values()) {
     try {
-      const feed = await fetchMangaFeed(sub.mangadex_id);
-      await sleep(300); // Stay well under MangaDex 5 req/s global limit
+      const feed = await fetchMangaFeed(group.mangadexId, group.languages);
+      await sleep(300);
 
       if (feed.length === 0) {
-        console.log(`- ${sub.title}: no chapters found for [${LANGUAGES.join(', ')}]`);
+        console.log(
+          `- ${group.subs[0].title} [${group.languages.join(',')}]: no chapters found`
+        );
         continue;
       }
 
-      // Deduplicate by chapter number within the fetched page, keeping the newest entry
+      // Deduplicate by chapter number keeping newest entry
       const byChapterNum = new Map();
       for (const ch of feed) {
         const chNum = formatChapterLabel(ch);
@@ -215,93 +239,140 @@ async function main() {
       }
 
       const uniqueChapters = Array.from(byChapterNum.values());
-      // Determine highest chapter by numeric chapter number, fallback to first in feed
       const sortedByNum = [...uniqueChapters].sort((a, b) => {
-        const numDiff = parseChapterNum(b.attributes?.chapter) - parseChapterNum(a.attributes?.chapter);
+        const numDiff =
+          parseChapterNum(b.attributes?.chapter) - parseChapterNum(a.attributes?.chapter);
         if (numDiff !== 0) return numDiff;
-        return new Date(b.attributes?.readableAt || b.attributes?.publishAt || 0) -
-          new Date(a.attributes?.readableAt || a.attributes?.publishAt || 0);
+        return (
+          new Date(b.attributes?.readableAt || b.attributes?.publishAt || 0) -
+          new Date(a.attributes?.readableAt || a.attributes?.publishAt || 0)
+        );
       });
 
       const newest = sortedByNum[0];
       const newestChapterNum = formatChapterLabel(newest);
       const newestChapterUrl = buildChapterUrl(newest);
 
-      // Update latest known chapter on subscription if changed or missing
-      if (
-        sub.latest_chapter !== newestChapterNum ||
-        sub.latest_chapter_url !== newestChapterUrl
-      ) {
-        await supabaseRequest(`manga_subscriptions?id=eq.${sub.id}`, {
-          method: 'PATCH',
-          body: {
-            latest_chapter: newestChapterNum,
-            latest_chapter_url: newestChapterUrl,
-          },
-        });
-      }
-
-      // Insert only chapters not yet recorded (unique_chapter_per_manga)
-      const lastReadNum = parseChapterNum(sub.last_read_chapter);
-      const rowsToInsert = uniqueChapters
-        .filter((ch) => {
-          const chNum = parseChapterNum(ch.attributes?.chapter);
-          // If user already read up to chapter X, don't flood unread feed with older chapters
-          if (lastReadNum > 0 && chNum >= 0 && chNum <= lastReadNum) {
-            return false;
-          }
-          return true;
-        })
-        .map((ch) => ({
-          mangadex_id: sub.mangadex_id,
-          chapter_number: formatChapterLabel(ch),
-          chapter_title: ch.attributes?.title || null,
-          translated_language: ch.attributes?.translatedLanguage || LANGUAGES[0] || 'en',
-          publish_at: ch.attributes?.readableAt || ch.attributes?.publishAt || new Date().toISOString(),
-          mangadex_chapter_id: ch.id,
-          chapter_url: buildChapterUrl(ch),
-          is_read: false,
-        }));
-
-      if (rowsToInsert.length === 0) {
-        console.log(`- ${sub.title}: up to date (latest: ${newestChapterNum})`);
-        continue;
-      }
-
-      const inserted = await supabaseRequest(
-        'manga_chapters?on_conflict=mangadex_id,chapter_number',
-        {
-          method: 'POST',
-          headers: {
-            Prefer: 'resolution=ignore-duplicates,return=representation',
-          },
-          body: rowsToInsert,
+      for (const sub of group.subs) {
+        const patchBody = {};
+        if (
+          sub.latest_chapter !== newestChapterNum ||
+          sub.latest_chapter_url !== newestChapterUrl
+        ) {
+          patchBody.latest_chapter = newestChapterNum;
+          patchBody.latest_chapter_url = newestChapterUrl;
         }
-      );
 
-      if (inserted && inserted.length > 0) {
-        console.log(`+ ${sub.title}: ${inserted.length} new chapter(s) detected (latest: ${newestChapterNum})`);
-        notificationsToSend.push({
-          mangadexId: sub.mangadex_id,
-          title: sub.title,
-          latestChapter: newestChapterNum,
-          latestChapterUrl: newestChapterUrl,
-          newChapters: inserted,
-        });
-      } else {
-        console.log(`- ${sub.title}: no new chapters (latest: ${newestChapterNum})`);
+        // Do not notify if paused or unlinked legacy row
+        if (sub.is_paused) {
+          if (Object.keys(patchBody).length > 0) {
+            await supabaseRequest(`manga_subscriptions?id=eq.${sub.id}`, {
+              method: 'PATCH',
+              body: patchBody,
+            });
+          }
+          console.log(`- ${sub.title} (user ${sub.user_id || 'legacy'}): paused`);
+          continue;
+        }
+
+        const lastReadNum = parseChapterNum(sub.last_read_chapter);
+        const rowsToInsert = uniqueChapters
+          .filter((ch) => {
+            const chNum = parseChapterNum(ch.attributes?.chapter);
+            if (lastReadNum > 0 && chNum >= 0 && chNum <= lastReadNum) {
+              return false;
+            }
+            return true;
+          })
+          .map((ch) => ({
+            user_id: sub.user_id,
+            mangadex_id: sub.mangadex_id,
+            chapter_number: formatChapterLabel(ch),
+            chapter_title: ch.attributes?.title || null,
+            translated_language:
+              ch.attributes?.translatedLanguage || group.languages[0] || 'en',
+            publish_at:
+              ch.attributes?.readableAt ||
+              ch.attributes?.publishAt ||
+              new Date().toISOString(),
+            mangadex_chapter_id: ch.id,
+            chapter_url: buildChapterUrl(ch),
+            is_read: false,
+          }));
+
+        let inserted = [];
+        if (rowsToInsert.length > 0 && sub.user_id) {
+          inserted =
+            (await supabaseRequest(
+              'manga_chapters?on_conflict=user_id,mangadex_id,chapter_number',
+              {
+                method: 'POST',
+                headers: {
+                  Prefer: 'resolution=ignore-duplicates,return=representation',
+                },
+                body: rowsToInsert,
+              }
+            )) || [];
+        }
+
+        if (inserted.length > 0) {
+          patchBody.unread_count = (sub.unread_count || 0) + inserted.length;
+          const userKey = sub.user_id;
+          if (!notificationsByUser.has(userKey)) {
+            notificationsByUser.set(userKey, []);
+          }
+          notificationsByUser.get(userKey).push({
+            mangadexId: sub.mangadex_id,
+            title: sub.title,
+            latestChapter: newestChapterNum,
+            latestChapterUrl: newestChapterUrl,
+            newChapters: inserted,
+          });
+          console.log(
+            `+ ${sub.title} (user ${sub.user_id}): ${inserted.length} new chapter(s)`
+          );
+        }
+
+        if (Object.keys(patchBody).length > 0) {
+          await supabaseRequest(`manga_subscriptions?id=eq.${sub.id}`, {
+            method: 'PATCH',
+            body: patchBody,
+          });
+        }
       }
     } catch (err) {
-      console.error(`Error checking ${sub.title} (${sub.mangadex_id}):`, err.message);
+      console.error(`Error checking ${group.mangadexId}:`, err.message);
     }
   }
 
-  if (notificationsToSend.length > 0) {
-    const tokens = await supabaseRequest('push_tokens?select=token');
-    console.log(
-      `Sending push notifications for ${notificationsToSend.length} manga(s) to ${tokens?.length || 0} device(s)...`
-    );
-    await sendExpoPushNotifications(tokens || [], notificationsToSend);
+  if (notificationsByUser.size > 0) {
+    const tokens = (await supabaseRequest('push_tokens?select=token,user_id')) || [];
+    const staleTokensAll = new Set();
+
+    for (const [userId, items] of notificationsByUser.entries()) {
+      const userTokens = tokens
+        .filter((t) => t.user_id === userId)
+        .map((t) => t.token);
+
+      if (userTokens.length === 0) {
+        console.log(`No push token registered for user ${userId}, skipping push.`);
+        continue;
+      }
+
+      console.log(
+        `Sending push for ${items.length} manga(s) to user ${userId} (${userTokens.length} device(s))...`
+      );
+      const stale = await sendExpoPushNotificationsForUser(userTokens, items);
+      stale.forEach((t) => staleTokensAll.add(t));
+    }
+
+    for (const staleToken of staleTokensAll) {
+      console.log(`Removing unregistered push token: ${staleToken}`);
+      await supabaseRequest(
+        `push_tokens?token=eq.${encodeURIComponent(staleToken)}`,
+        { method: 'DELETE' }
+      );
+    }
   } else {
     console.log('No new chapters detected across all subscriptions.');
   }

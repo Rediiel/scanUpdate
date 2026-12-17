@@ -19,6 +19,7 @@ interface NotificationsTabProps {
   onRefresh: () => void;
   onMarkAsRead: (chapter: MangaChapter) => Promise<void>;
   onMarkAllAsRead: () => Promise<void>;
+  onOpenMangaDetail?: (sub: MangaSubscription) => void;
 }
 
 function formatRelativeDate(iso: string): string {
@@ -41,6 +42,7 @@ export function NotificationsTab({
   onRefresh,
   onMarkAsRead,
   onMarkAllAsRead,
+  onOpenMangaDetail,
 }: NotificationsTabProps) {
   const [filter, setFilter] = useState<'unread' | 'all'>('unread');
 
@@ -154,13 +156,18 @@ export function NotificationsTab({
               onPress={() => handleOpenChapter(item)}
               style={[styles.card, !item.is_read && styles.cardUnread]}
             >
-              {manga?.cover_url ? (
-                <Image source={{ uri: manga.cover_url }} style={styles.cover} />
-              ) : (
-                <View style={[styles.cover, styles.coverPlaceholder]}>
-                  <Ionicons name="book-outline" size={20} color="#64748B" />
-                </View>
-              )}
+              <TouchableOpacity
+                disabled={!manga || !onOpenMangaDetail}
+                onPress={() => manga && onOpenMangaDetail?.(manga)}
+              >
+                {manga?.cover_url ? (
+                  <Image source={{ uri: manga.cover_url }} style={styles.cover} />
+                ) : (
+                  <View style={[styles.cover, styles.coverPlaceholder]}>
+                    <Ionicons name="book-outline" size={20} color="#64748B" />
+                  </View>
+                )}
+              </TouchableOpacity>
 
               <View style={styles.cardBody}>
                 <View style={styles.titleRow}>
